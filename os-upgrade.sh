@@ -11,7 +11,12 @@
 # Uso local:
 #   chmod +x os-upgrade.sh && sudo ./os-upgrade.sh
 #
+# Al arrancar te pregunta el modo: verbose, no verbose o cancelar.
+# Para saltarte esa pregunta (p. ej. en el curl | bash automático), define
+# VERBOSE=1 o VERBOSE=0 como variable de entorno antes de lanzarlo.
+#
 # Variables de entorno opcionales:
+#   VERBOSE=0/1          -> salta el menú inicial: 1 = verbose, 0 = no verbose
 #   AUTO_REBOOT=1        -> reinicia automáticamente al terminar (por defecto 0)
 #   ASSUME_YES=1         -> no pide confirmación antes de empezar (por defecto 0)
 #   SKIP_BACKUP=0/1       -> desactiva el backup de /etc/apt (por defecto 0, o sea SÍ hace backup)
@@ -19,16 +24,80 @@
 set -euo pipefail
 
 LOG_FILE="/var/log/os-upgrade-$(date +%Y%m%d-%H%M%S).log"
-exec > >(tee -a "$LOG_FILE") 2>&1
 
 AUTO_REBOOT="${AUTO_REBOOT:-0}"
 ASSUME_YES="${ASSUME_YES:-0}"
 SKIP_BACKUP="${SKIP_BACKUP:-0}"
+VERBOSE="${VERBOSE:-}"
+
+# fd 3 = terminal real. La usamos para que los mensajes de progreso (c_green,
+# c_yellow, c_red, prompts) se vean SIEMPRE en pantalla, incluso en modo no
+# verbose donde el output crudo de apt/dpkg solo va al log.
+exec 3>&1
+
+# ---------- menú inicial: verbose / no verbose / cancelar ----------
+choose_mode() {
+  if [[ "$VERBOSE" == "0" || "$VERBOSE" == "1" ]]; then
+    return 0
+  fi
+  {
+    echo ""
+    echo "¿Cómo quieres ejecutar el upgrade?"
+    echo "  1) Verbose     - ver en pantalla todo el output de apt/dpkg"
+    echo "  2) No verbose  - solo mensajes de progreso (el detalle completo queda en el log)"
+    echo "  3) Cancelar"
+  } >&3
+  local choice
+  read -r -p "Opción [1/2/3]: " choice
+  case "$choice" in
+    1) VERBOSE=1 ;;
+    2) VERBOSE=0 ;;
+    *) echo "Cancelado por el usuario." >&3; exit 0 ;;
+  esac
+}
+
+choose_mode
+
+# Según el modo elegido: en verbose, todo (apt/dpkg incluido) va a pantalla
+# Y al log. En no verbose, todo va SOLO al log; los mensajes de progreso
+# igualmente se verán porque usan fd 3 (ver log_msg más abajo).
+if [[ "$VERBOSE" == "1" ]]; then
+  exec > >(tee -a "$LOG_FILE") 2>&1
+else
+  exec >> "$LOG_FILE" 2>&1
+fi
+
+c_yellow_early() { printf '\033[33m%s\033[0m\n' "$*" >&3; }
+c_yellow_early "Modo: $([ "$VERBOSE" == "1" ] && echo verbose || echo 'no verbose (silencioso)')"
+c_yellow_early "Log completo en: $LOG_FILE"
+
+# Siempre en modo no interactivo: sin esto, debconf puede intentar preguntar
+# algo y quedarse colgado cuando el script corre vía 'curl | bash' (sin TTY).
+export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_PRIORITY=critical
+
+# Opciones de dpkg para conffiles modificados: usa la acción por defecto y,
+# si hay conflicto, conserva la versión que ya tenías (la más segura para
+# no perder configuración local, p.ej. /etc/crontab, /etc/ssh/sshd_config).
+# Sin esto, dpkg pregunta interactivamente y, sin TTY, aborta con
+# "end of file on stdin at conffile prompt" dejando paquetes a medio configurar.
+DPKG_CONFFILE_OPTS=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+# Wrapper para todas las llamadas a apt-get: fuerza no interactivo, aplica
+# las opciones de conffiles anteriores, y desconecta stdin de /dev/null para
+# que nada quede esperando entrada aunque algo se escape a los controles previos.
+apt_get() {
+  apt-get "${DPKG_CONFFILE_OPTS[@]}" -y "$@" < /dev/null
+}
 
 # ---------- utilidades ----------
-c_red()   { printf '\033[31m%s\033[0m\n' "$*"; }
-c_green() { printf '\033[32m%s\033[0m\n' "$*"; }
-c_yellow(){ printf '\033[33m%s\033[0m\n' "$*"; }
+# Los mensajes de progreso se escriben al log (fd 1, que ya está redirigido
+# arriba) Y también a la terminal real (fd 3), para que se vean siempre,
+# aunque estemos en modo no verbose.
+log_msg() { printf '%b\n' "$*"; printf '%b\n' "$*" >&3; }
+c_red()   { log_msg "\033[31m$*\033[0m"; }
+c_green() { log_msg "\033[32m$*\033[0m"; }
+c_yellow(){ log_msg "\033[33m$*\033[0m"; }
 die()     { c_red "ERROR: $*"; exit 1; }
 
 need_root() {
@@ -42,15 +111,23 @@ confirm() {
   if [[ "$ASSUME_YES" == "1" ]]; then
     return 0
   fi
-  read -r -p "$prompt [s/N]: " ans
+  printf '%s [s/N]: ' "$prompt" >&3
+  local ans
+  read -r ans
   [[ "$ans" =~ ^[sSyY]$ ]]
 }
 
 check_lxc() {
   if [[ -f /run/systemd/container ]] || grep -qa container=lxc /proc/1/environ 2>/dev/null; then
     c_yellow "Detectado entorno de contenedor (LXC/Proxmox). Aplico ajustes específicos."
-    export DEBIAN_FRONTEND=noninteractive
   fi
+}
+
+# Repara cualquier paquete que haya quedado a medio configurar de una
+# ejecución anterior antes de seguir (idempotente si no hay nada roto).
+fix_broken_state() {
+  dpkg --configure -a "${DPKG_CONFFILE_OPTS[@]}" < /dev/null || true
+  apt_get -f install || true
 }
 
 backup_apt() {
@@ -65,8 +142,8 @@ backup_apt() {
 }
 
 apt_cleanup() {
-  apt-get autoremove --purge -y || true
-  apt-get autoclean -y || true
+  apt_get autoremove --purge || true
+  apt_get autoclean || true
 }
 
 # ---------- Debian ----------
@@ -89,7 +166,7 @@ debian_next_codename() {
   local next=""
 
   if ! command -v debian-distro-info >/dev/null 2>&1; then
-    apt-get install -y distro-info >/dev/null 2>&1 || true
+    apt_get install distro-info >/dev/null 2>&1 || true
   fi
 
   if command -v debian-distro-info >/dev/null 2>&1; then
@@ -127,11 +204,12 @@ upgrade_debian() {
   confirm "¿Continuar con el upgrade $current -> $next?" || die "Cancelado por el usuario."
 
   backup_apt
+  fix_broken_state
 
   c_yellow "[1/6] Actualizando paquetes en la versión actual ($current)..."
-  apt-get update
-  apt-get -y upgrade
-  apt-get -y full-upgrade
+  apt_get update
+  apt_get upgrade
+  apt_get full-upgrade
   apt_cleanup
 
   c_yellow "[2/6] Cambiando las fuentes de APT de '$current' a '$next'..."
@@ -143,13 +221,13 @@ upgrade_debian() {
   fi
 
   c_yellow "[3/6] Actualizando índices de paquetes ($next)..."
-  apt-get update
+  apt_get update
 
   c_yellow "[4/6] Upgrade mínimo sin paquetes nuevos..."
-  apt-get -y upgrade --without-new-pkgs
+  apt_get upgrade --without-new-pkgs
 
   c_yellow "[5/6] Full-upgrade (dist-upgrade) a $next..."
-  apt-get -y full-upgrade
+  apt_get full-upgrade
 
   c_yellow "[6/6] Limpieza final..."
   apt_cleanup
@@ -172,14 +250,15 @@ upgrade_ubuntu() {
   confirm "¿Continuar con la actualización de Ubuntu a la siguiente versión disponible?" || die "Cancelado por el usuario."
 
   backup_apt
+  fix_broken_state
 
   c_yellow "[1/4] Actualizando paquetes actuales..."
-  apt-get update
-  apt-get -y upgrade
+  apt_get update
+  apt_get upgrade
   apt_cleanup
 
   c_yellow "[2/4] Instalando herramienta de actualización de release..."
-  apt-get install -y ubuntu-release-upgrader-core
+  apt_get install ubuntu-release-upgrader-core
 
   c_yellow "[3/4] Lanzando do-release-upgrade..."
   # -f DistUpgradeViewNonInteractive evita prompts, pero en contenedores puede
